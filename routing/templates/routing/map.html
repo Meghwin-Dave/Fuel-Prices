@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if result %}{{ result.start.label }} → {{ result.finish.label }} · {% endif %}Fuel route planner</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <style>
+    :root { --ink:#1d2430; --muted:#5d6878; --line:#e3e7ee; --accent:#0b6bcb; --fuel:#d9480f; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); display:flex; height:100vh; }
+    aside { width:380px; flex:none; overflow:auto; border-right:1px solid var(--line); padding:16px 18px; }
+    #map { flex:1; }
+    h1 { font-size:17px; margin:0 0 12px; }
+    form { display:grid; gap:8px; margin-bottom:14px; }
+    label { font-size:12px; color:var(--muted); display:grid; gap:3px; }
+    input { font:inherit; padding:7px 9px; border:1px solid #cfd6e0; border-radius:6px; }
+    .row { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+    button { font:inherit; font-weight:600; padding:8px; border:0; border-radius:6px; background:var(--accent); color:#fff; cursor:pointer; }
+    .err { background:#fff1f0; border:1px solid #ffccc7; color:#a8071a; padding:8px 10px; border-radius:6px; }
+    .totals { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:10px 0 14px; }
+    .totals div { border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+    .totals b { display:block; font-size:18px; font-variant-numeric:tabular-nums; }
+    .totals span { font-size:12px; color:var(--muted); }
+    ol { padding:0; margin:0; list-style:none; }
+    li { border-top:1px solid var(--line); padding:9px 0; }
+    li .n { display:inline-grid; place-items:center; width:20px; height:20px; border-radius:50%; background:var(--fuel); color:#fff; font-size:11px; font-weight:700; margin-right:6px; }
+    li small { color:var(--muted); display:block; margin-left:26px; font-variant-numeric:tabular-nums; }
+    .note { color:var(--muted); font-size:12px; margin-top:12px; }
+    .stop-icon { background:var(--fuel); color:#fff; border:2px solid #fff; border-radius:50%; font:700 11px/18px system-ui; text-align:center; box-shadow:0 1px 3px rgba(0,0,0,.4); }
+  </style>
+</head>
+<body>
+<aside>
+  <h1>Fuel route planner</h1>
+  <form method="get" action="{% url 'route-map' %}">
+    <label>Start<input name="start" value="{{ form.start.value|default_if_none:'' }}" placeholder="New York, NY" required></label>
+    <label>Finish<input name="finish" value="{{ form.finish.value|default_if_none:'' }}" placeholder="Los Angeles, CA" required></label>
+    <div class="row">
+      <label>Start fuel %<input name="start_fuel_percent" type="number" min="0" max="100" value="{{ form.start_fuel_percent.value|default_if_none:'' }}" placeholder="0"></label>
+      <label>Corridor (mi)<input name="corridor_miles" type="number" min="1" max="50" value="{{ form.corridor_miles.value|default_if_none:'' }}" placeholder="10"></label>
+    </div>
+    <button type="submit">Plan route</button>
+  </form>
+
+  {% if error %}<div class="err">{{ error }}</div>{% endif %}
+
+  {% if result %}
+    <div class="totals">
+      <div><b>${{ result.summary.total_fuel_cost|floatformat:2 }}</b><span>total fuel cost</span></div>
+      <div><b>{{ result.route.distance_miles|floatformat:0 }} mi</b><span>{{ result.route.duration_hours|floatformat:1 }} h driving</span></div>
+      <div><b>{{ result.summary.number_of_stops }}</b><span>fuel stops</span></div>
+      <div><b>{% if result.summary.average_price_per_gallon %}${{ result.summary.average_price_per_gallon|floatformat:3 }}{% else %}–{% endif %}</b><span>avg price / gal</span></div>
+    </div>
+    <ol>
+      {% for s in result.fuel_stops %}
+        <li><span class="n">{{ s.stop }}</span><b>{{ s.station.name }}</b>
+          <small>{{ s.station.city }}, {{ s.station.state }} · mile {{ s.route_mile|floatformat:0 }}</small>
+          <small>{{ s.gallons_purchased|floatformat:1 }} gal × ${{ s.price_per_gallon|floatformat:3 }} = <b>${{ s.cost|floatformat:2 }}</b></small>
+        </li>
+      {% empty %}<li>No fuel needs to be bought for this trip.</li>{% endfor %}
+    </ol>
+    {% for w in result.warnings %}<p class="note">⚠ {{ w }}</p>{% endfor %}
+    <p class="note">Stations are plotted at their city's centroid. Routing © OSRM / OpenStreetMap contributors.</p>
+  {% endif %}
+</aside>
+<div id="map"></div>
+
+{{ result.geojson|json_script:"plan-geojson" }}
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script>
+  const map = L.map("map").setView([39.5, -98.35], 4);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 18, attribution: "&copy; OpenStreetMap contributors"
+  }).addTo(map);
+
+  const data = JSON.parse(document.getElementById("plan-geojson").textContent);
+  if (data) {
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+    const layer = L.geoJSON(data, {
+      style: { color: "#0b6bcb", weight: 5, opacity: 0.8 },
+      pointToLayer: (f, latlng) => {
+        const p = f.properties;
+        if (p.kind === "fuel_stop") {
+          return L.marker(latlng, { icon: L.divIcon({ className: "stop-icon", html: p.stop, iconSize: [22, 22] }) });
+        }
+        return L.circleMarker(latlng, { radius: 8, color: "#fff", weight: 2, fillOpacity: 1,
+          fillColor: p.kind === "start" ? "#2b8a3e" : "#1d2430" });
+      },
+      onEachFeature: (f, lyr) => {
+        const p = f.properties;
+        if (p.kind === "fuel_stop") {
+          lyr.bindPopup(`<b>${p.stop}. ${esc(p.name)}</b><br>${esc(p.address)}<br>${esc(p.city)}<br>` +
+            `Mile ${p.route_mile} · $${p.price_per_gallon.toFixed(3)}/gal<br>` +
+            `${p.gallons_purchased} gal → <b>$${p.cost.toFixed(2)}</b>`);
+        } else if (p.kind !== "route") {
+          lyr.bindPopup(`<b>${p.kind === "start" ? "Start" : "Finish"}</b><br>${esc(p.label)}`);
+        }
+      },
+    }).addTo(map);
+    map.fitBounds(layer.getBounds(), { padding: [30, 30] });
+  }
+</script>
+</body>
+</html>
